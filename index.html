@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pi EDM Player</title>
+<style>
+:root{color-scheme:dark;--bg:#17122b;--card:#241d42;--text:#f3f0ff;--dim:#b3aad6;--hot:#ffcf3f}
+body{margin:0 auto;max-width:720px;padding:16px 16px 140px;background:var(--bg);color:var(--text);font:16px system-ui,sans-serif}
+h1{font-size:2rem;margin:8px 0 16px}
+button,input{font:inherit;color:inherit;background:var(--card);border:2px solid transparent;border-radius:8px;padding:10px 14px}
+button{cursor:pointer}
+button:focus-visible,input:focus{border-color:var(--hot);outline:0}
+nav,form{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+input{flex:1;min-width:0}
+#list button{display:block;width:100%;text-align:left;margin-bottom:6px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#list button.on{background:var(--hot);color:var(--bg)}
+small{opacity:.75}
+footer{position:fixed;left:0;right:0;bottom:0;background:var(--card);padding:12px;text-align:center}
+footer button{background:var(--bg)}
+#now{margin-bottom:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+</style>
+</head>
+<body>
+<h1>Pi EDM Player</h1>
+<nav id="genres"></nav>
+<form id="search"><input id="q" placeholder="Search tracks or artists" aria-label="Search"><button>Search</button></form>
+<nav><button id="radio">Live EDM radio</button></nav>
+<p id="status" role="status"></p>
+<div id="list"></div>
+<footer>
+  <div id="now">Pick a track to start</div>
+  <button id="prev">Previous</button> <button id="play">Play</button> <button id="next">Next</button>
+  <input id="vol" type="range" min="0" max="1" step="0.05" value="0.8" aria-label="Volume">
+</footer>
+<script>
+const AUDIUS = 'https://api.audius.co/v1';
+const APP = 'app_name=PiEDMPlayer';
+const RADIO = ['https://de1.api.radio-browser.info', 'https://de2.api.radio-browser.info'];
+const $ = id => document.getElementById(id);
+const audio = new Audio();
+let shown = [], queue = [], index = -1, failures = 0, request = 0;
+
+async function getJSON(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+const toTrack = t => ({
+  title: t.title,
+  by: t.user?.name || 'Unknown artist',
+  url: `${AUDIUS}/tracks/${encodeURIComponent(t.id)}/stream?${APP}`
+});
+
+async function load(fetcher) {
+  const mine = ++request;           // ignore slow, outdated replies
+  $('status').textContent = 'Loading…';
+  try {
+    const items = await fetcher();
+    if (mine !== request) return;
+    shown = items;
+    render();
+    $('status').textContent = items.length ? '' : 'Nothing found. Try another search.';
+  } catch (e) {
+    if (mine === request) $('status').textContent = 'Could not load. Check your internet and try again.';
+  }
+}
+
+const trending = genre => load(async () =>
+  (await getJSON(`${AUDIUS}/tracks/trending?genre=${encodeURIComponent(genre)}&${APP}`)).data.map(toTrack));
+
+const search = q => load(async () =>
+  (await getJSON(`${AUDIUS}/tracks/search?query=${encodeURIComponent(q)}&${APP}`)).data.map(toTrack));
+
+const radio = () => load(async () => {
+  const path = '/json/stations/search?tag=edm&hidebroken=true&order=clickcount&reverse=true&limit=50';
+  let data;
+  try { data = await getJSON(RADIO[0] + path); }
+  catch { data = await getJSON(RADIO[1] + path); }
+  return data.filter(s => s.url_resolved && !s.hls)
+    .map(s => ({ title: s.name.trim(), by: 'Live radio', url: s.url_resolved }));
+});
+
+function render() {
+  $('list').replaceChildren(...shown.map((t, i) => {
+    const b = document.createElement('button');
+    const small = document.createElement('small');
+    small.textContent = ' by ' + t.by;
+    b.append(t.title, small);
+    if (queue[index]?.url === t.url) b.className = 'on';
+    b.onclick = () => { queue = shown.slice(); failures = 0; start(i); };
+    return b;
+  }));
+}
+
+function start(i) {
+  if (!queue.length) return;
+  index = (i + queue.length) % queue.length;
+  const t = queue[index];
+  audio.src = t.url;
+  audio.play().catch(() => {});     // real failures arrive as 'error'
+  $('now').textContent = `${t.title} by ${t.by}`;
+  render();
+}
+
+audio.onplaying = () => { failures = 0; $('status').textContent = ''; $('play').textContent = 'Pause'; };
+audio.onpause = () => $('play').textContent = 'Play';
+audio.onwaiting = () => $('status').textContent = 'Buffering…';
+audio.onended = () => start(index + 1);
+audio.onerror = () => {
+  if (++failures < Math.min(5, queue.length)) start(index + 1);
+  else $('status').textContent = 'Playback failed. Pick another track or list.';
+};
+
+$('play').onclick = () => {
+  if (index < 0) { queue = shown.slice(); start(0); }
+  else if (audio.paused) audio.play().catch(() => start(index));
+  else audio.pause();
+};
+$('next').onclick = () => { failures = 0; start(index + 1); };
+$('prev').onclick = () => { failures = 0; start(index - 1); };
+$('vol').oninput = e => audio.volume = e.target.value;
+audio.volume = 0.8;
+$('radio').onclick = radio;
+$('search').onsubmit = e => { e.preventDefault(); const q = $('q').value.trim(); if (q) search(q); };
+
+for (const g of ['Electronic', 'House', 'Techno', 'Trance', 'Dubstep', 'Drum & Bass']) {
+  const b = document.createElement('button');
+  b.textContent = g;
+  b.onclick = () => trending(g);
+  $('genres').append(b);
+}
+trending('Electronic');
+</script>
+</body>
+</html>
